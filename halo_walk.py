@@ -1,6 +1,6 @@
 bl_info = {
     "name": "Halo Walk",
-    "author": "Claude",
+    "author": "mrgreen",
     "version": (1, 0, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Halo",

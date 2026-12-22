@@ -44,10 +44,22 @@ When you exit with recording on, a camera is created with the path you walked.
 
 The panel also shows live numbers for run speed, jump height, crouch jump, and air time.
 
+## Known limitations
+
+- Collision only against visible mesh/curve/surface objects (hidden or wireframe objects are ignored)
+- No vehicles, weapons, or ability systems — pure movement playtest
+- Gravity and sprint values for Reach / Halo 4 / Infinite are estimates
+- Very complex or high-poly scenes may build the collider slowly the first time
+- No sliding, ladder climbing, or soft landing animations
+
 ## Notes
 
-- Collision uses a capsule controller against visible meshes
+- Uses a capsule controller + BVH collision
 - Optional safety floor at Z = 0
 - Recording bakes a camera with location + rotation keyframes
 
 Made for quick playtesting of Halo-style maps and geometry in Blender.
+
+## License
+
+MIT
