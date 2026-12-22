@@ -1,18 +1,22 @@
 bl_info = {
     "name": "Halo Walk",
     "author": "mrgreen",
-    "version": (1, 0, 0),
+    "version": (1, 2, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar (N) > Halo",
     "description": "First-person playtesting with Halo-style movement presets",
     "category": "3D View",
 }
 
+import ctypes
 import math
 import time
 
 import blf
 import bpy
+import gpu
+from bpy.app.handlers import persistent
+from gpu_extras.batch import batch_for_shader
 from mathutils import Euler, Vector
 from mathutils.bvhtree import BVHTree
 
@@ -52,6 +56,84 @@ def stats(s):
     out["radius"] = 0.2 * k
     out["step"] = 0.12 * k
     return out
+
+
+BUTTONS = {"UP": 0x0001, "DOWN": 0x0002, "LEFT": 0x0004, "RIGHT": 0x0008, "START": 0x0010,
+           "BACK": 0x0020, "LS": 0x0040, "RS": 0x0080, "LB": 0x0100, "RB": 0x0200,
+           "A": 0x1000, "B": 0x2000, "X": 0x4000, "Y": 0x8000}
+LAYOUTS = {"DEFAULT": {"jump": "A", "sprint": "LB"},
+           "BUMPER": {"jump": "LB", "sprint": "A"}}
+
+
+TRAILS = []  # jump arcs, each a list of feet positions
+DRAW = {}
+
+
+def draw_trails():
+    context = bpy.context
+    settings = getattr(context.scene, "halo_walk", None)
+    if not TRAILS or settings is None or not settings.show_trails:
+        return
+    shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+    shader.uniform_float("viewportSize", (context.region.width, context.region.height))
+    shader.uniform_float("lineWidth", 3.0)
+    shader.uniform_float("color", (1.0, 0.65, 0.1, 1.0))
+    for trail in TRAILS:
+        batch_for_shader(shader, "LINE_STRIP", {"pos": [tuple(v) for v in trail]}).draw(shader)
+
+
+@persistent
+def clear_trails_on_load(*args):
+    TRAILS.clear()
+
+
+class _Gamepad(ctypes.Structure):
+    _fields_ = [("buttons", ctypes.c_ushort), ("lt", ctypes.c_ubyte), ("rt", ctypes.c_ubyte),
+                ("lx", ctypes.c_short), ("ly", ctypes.c_short), ("rx", ctypes.c_short), ("ry", ctypes.c_short)]
+
+
+class _State(ctypes.Structure):
+    _fields_ = [("packet", ctypes.c_uint32), ("pad", _Gamepad)]
+
+
+def stick(x, y, deadzone):
+    """Radial deadzone; returns x, y with length 0..1."""
+    x, y = x / 32767, y / 32767
+    length = math.hypot(x, y)
+    if length <= deadzone:
+        return 0.0, 0.0
+    scale = min(1.0, (length - deadzone) / (1 - deadzone)) / length
+    return x * scale, y * scale
+
+
+class Controller:
+    """First connected XInput controller (Windows only)."""
+
+    def __init__(self):
+        self.dll, self.index, self.next_scan = None, None, 0.0
+        for name in ("xinput1_4", "xinput9_1_0"):
+            try:
+                self.dll = ctypes.WinDLL(name)
+                break
+            except (AttributeError, OSError):
+                pass
+
+    def read(self):
+        if self.dll is None:
+            return None
+        state = _State()
+        if self.index is not None:
+            if self.dll.XInputGetState(self.index, ctypes.byref(state)) == 0:
+                return state.pad
+            self.index = None
+        if time.perf_counter() < self.next_scan:  # scanning empty slots is slow
+            return None
+        self.next_scan = time.perf_counter() + 2.0
+        for i in range(4):
+            if self.dll.XInputGetState(i, ctypes.byref(state)) == 0:
+                self.index = i
+                return state.pad
+        return None
 
 
 class _ColliderEntry:
@@ -392,6 +474,7 @@ class Player:
         self.takeoff = None
         self.peak = self.air_time = 0.0
         self.last_jump = (0.0, 0.0)
+        self.path, self.finished = [], None
 
     def ray_down(self, origin, dist):
         best = None
@@ -433,7 +516,7 @@ class Player:
         forward = Vector((-math.sin(yaw), math.cos(yaw), 0))
         right = Vector((math.cos(yaw), math.sin(yaw), 0))
         speeds = st["crouch"] if self.crouched and self.grounded else st["run"]
-        length = math.hypot(fwd, side) or 1.0
+        length = max(1.0, math.hypot(fwd, side))
         f, s = fwd / length, side / length
         boost = st["sprint"] if sprint and fwd > 0 and not self.crouched else 1.0
         target = forward * (f * (speeds[0] * boost if f >= 0 else speeds[1])) + right * (s * speeds[2])
@@ -451,6 +534,7 @@ class Player:
             self.vel.z = st["jump"]
             self.grounded = False
             self.takeoff, self.peak, self.air_time = self.pos.z, 0.0, 0.0
+            self.path = [self.pos.copy()]
 
         previous = self.pos.z
         self.pos.x += self.vel.x * dt
@@ -473,9 +557,11 @@ class Player:
 
         if self.takeoff is not None:
             self.air_time += dt
+            self.path.append(self.pos.copy())
             self.peak = max(self.peak, self.pos.z - self.takeoff)
             if self.grounded:
                 self.last_jump, self.takeoff = (self.peak, self.air_time), None
+                self.finished = self.path
 
     def collide(self, st):
         if not self.bvh:
@@ -515,8 +601,17 @@ def draw_hud(op):
         f"{PRESETS[op.settings.preset]['label']}   {speed:.2f} m/s",
         f"Last jump: {p.last_jump[0] / per_m:.2f} m high, {p.last_jump[1]:.2f} s",
         "WASD move | Space jump | C crouch | Shift sprint" + ("" if st["sprint"] > 1 else " (off)"),
-        "1-6 preset | T respawn | R record" + (" [REC]" if op.recording else "") + " | Esc exit",
+        "G set spawn | F fly | J trails | V distance | 1-6 preset | T respawn | R record" + (" [REC]" if op.recording else "") + " | Esc exit",
     ]
+    if op.pad_connected:
+        keys = LAYOUTS[op.settings.pad_layout]
+        lines.append(f"Pad: {keys['jump']} jump | LS/B crouch | {keys['sprint']} toggle sprint | "
+                     "D-pad left/right preset, up record, down trails | Back respawn | Start exit")
+        lines.append("Pad: X set spawn | Y fly | RS click distance")
+    tags = [name for name, on in (("FLY", op.fly), ("TRAILS", op.settings.show_trails),
+                                  ("DISTANCE", op.settings.show_distance)) if on]
+    if tags:
+        lines.insert(0, "  ".join(tags))
     blf.size(0, 15)
     blf.color(0, 0.6, 0.85, 1.0, 1.0)
     for i, text in enumerate(lines):
@@ -524,6 +619,12 @@ def draw_hud(op):
         blf.draw(0, text)
     blf.position(0, region.width / 2 - 4, region.height / 2 - 5, 0)
     blf.draw(0, "+")
+    if op.target:
+        blf.position(0, region.width / 2 + 16, region.height / 2 - 24, 0)
+        blf.draw(0, f"{op.target[0]:.2f} m away, {op.target[1]:+.2f} m high")
+    if time.perf_counter() < op.message_until:
+        blf.position(0, region.width / 2 - 36, region.height / 2 + 30, 0)
+        blf.draw(0, op.message)
 
 
 class HALOWALK_OT_start(bpy.types.Operator):
@@ -563,6 +664,15 @@ class HALOWALK_OT_start(bpy.types.Operator):
         self.space.lens = 36.0 / math.tan(self.settings.fov / 2)
         self.space.clip_start = 0.05 * UNIT_SCALE[self.settings.units]
 
+        self.controller = Controller()
+        pad = self.controller.read()
+        self.pad_connected = pad is not None
+        self.pad_buttons = pad.buttons if pad else 0  # ignore buttons already held
+        self.pad_sprinting = False
+        self.fly = False
+        self.message, self.message_until = "", 0.0
+        self.target, self.next_probe = None, 0.0
+        self.spawn_yaw = self.yaw
         self.held = set()
         self.jump = self.recording = False
         self.frames = []
@@ -589,7 +699,9 @@ class HALOWALK_OT_start(bpy.types.Operator):
                 self.pitch = max(-1.5, min(1.5, self.pitch + dy * sens))
                 self.window.cursor_warp(*self.centre)
         elif event.type == "TIMER":
-            self.tick(context)
+            if self.tick(context):
+                self.finish(context)
+                return {"FINISHED"}
         elif event.value == "PRESS":
             self.held.add(event.type)
             if event.is_repeat:
@@ -597,31 +709,142 @@ class HALOWALK_OT_start(bpy.types.Operator):
             elif event.type == "SPACE":
                 self.jump = True
             elif event.type in KEYS:
-                self.settings.preset = KEYS[event.type]
-                self.player.set_crouch(stats(self.settings), False)
+                self.set_preset(KEYS[event.type])
             elif event.type == "T":
-                self.player.pos = self.spawn.copy()
-                self.player.vel.zero()
+                self.respawn()
+            elif event.type == "G":
+                self.set_spawn()
+            elif event.type == "F":
+                self.toggle_fly()
+            elif event.type == "J":
+                self.settings.show_trails = not self.settings.show_trails
+            elif event.type == "V":
+                self.settings.show_distance = not self.settings.show_distance
             elif event.type == "R":
                 self.recording = not self.recording
         elif event.value == "RELEASE":
             self.held.discard(event.type)
         return {"RUNNING_MODAL"}
 
+    def set_preset(self, key):
+        self.settings.preset = key
+        self.player.set_crouch(stats(self.settings), False)
+
+    def respawn(self):
+        self.player.pos = self.spawn.copy()
+        self.player.vel.zero()
+        self.player.takeoff = None
+        self.player.grounded = False
+        self.yaw = self.spawn_yaw
+
+    def set_spawn(self):
+        self.spawn, self.spawn_yaw = self.player.pos.copy(), self.yaw
+        self.message, self.message_until = "Spawn set", time.perf_counter() + 1.5
+
+    def toggle_fly(self):
+        self.fly = not self.fly
+        p = self.player
+        p.vel.zero()
+        p.takeoff, p.grounded, p.crouched = None, False, False
+
+    def fly_move(self, st, dt, fwd, side, rise, sprint):
+        flat = math.cos(self.pitch)
+        ahead = Vector((-math.sin(self.yaw) * flat, math.cos(self.yaw) * flat, math.sin(self.pitch)))
+        right = Vector((math.cos(self.yaw), math.sin(self.yaw), 0))
+        move = ahead * fwd + right * side + Vector((0, 0, rise))
+        if move.length > 1:
+            move.normalize()
+        self.player.vel = move * st["run"][0] * (6 if sprint else 3)
+        self.player.pos += self.player.vel * dt
+
+    def probe(self, context, eye, rot):
+        """Horizontal distance and height (from the feet) of what is under the crosshair."""
+        hit, point, *_ = context.scene.ray_cast(context.evaluated_depsgraph_get(), eye,
+                                                rot @ Vector((0, 0, -1)))
+        if not hit:
+            return None
+        offset = point - self.player.pos
+        per_m = UNIT_SCALE[self.settings.units]
+        return offset.xy.length / per_m, offset.z / per_m
+
+    def read_pad(self, elapsed):
+        """Apply look and button presses. Returns move axes, held actions and exit flag."""
+        pad = self.controller.read()
+        self.pad_connected = pad is not None
+        if pad is None:
+            self.pad_buttons = 0
+            self.pad_sprinting = False
+            return 0.0, 0.0, False, False, False
+        pressed = pad.buttons & ~self.pad_buttons
+        self.pad_buttons = pad.buttons
+        keys = LAYOUTS[self.settings.pad_layout]
+        down = lambda name: bool(pad.buttons & BUTTONS[name])
+        tapped = lambda name: bool(pressed & BUTTONS[name])
+
+        side, fwd = stick(pad.lx, pad.ly, 0.24)
+        lx, ly = stick(pad.rx, pad.ry, 0.27)
+        # Sensitivity 1-10; squared response gives fine aim near the centre.
+        rate = math.radians(40 + 20 * self.settings.pad_sensitivity) * math.hypot(lx, ly) * elapsed
+        invert = -1 if self.settings.pad_invert else 1
+        self.yaw -= lx * rate
+        self.pitch = max(-1.5, min(1.5, self.pitch + ly * rate * 0.6 * invert))
+
+        if tapped(keys["jump"]):
+            self.jump = True
+        # Press to sprint, press again to stop. Easing off the stick or crouching also stops it.
+        if tapped(keys["sprint"]):
+            self.pad_sprinting = not self.pad_sprinting
+        crouch = down("LS") or down("B")
+        if fwd <= 0.5 or crouch:
+            self.pad_sprinting = False
+        if tapped("BACK"):
+            self.respawn()
+        if tapped("X"):
+            self.set_spawn()
+        if tapped("Y"):
+            self.toggle_fly()
+        if tapped("DOWN"):
+            self.settings.show_trails = not self.settings.show_trails
+        if tapped("RS"):
+            self.settings.show_distance = not self.settings.show_distance
+        if tapped("UP"):
+            self.recording = not self.recording
+        step = tapped("RIGHT") - tapped("LEFT")
+        if step:
+            names = list(PRESETS)
+            self.set_preset(names[(names.index(self.settings.preset) + step) % len(names)])
+        return fwd, side, crouch, self.pad_sprinting, tapped("START")
+
     def tick(self, context):
         now = time.perf_counter()
         elapsed = min(now - self.clock, 0.1)
         self.clock = now
         self.bank += elapsed
+        pad_fwd, pad_side, pad_crouch, pad_sprint, leave = self.read_pad(elapsed)
+        if leave:
+            return True
         st, p, held = stats(self.settings), self.player, self.held
         dt = 1 / 120
         while self.bank >= dt:
             self.bank -= dt
-            p.set_crouch(st, bool(held & {"C", "LEFT_CTRL"}))
-            p.step(st, dt, ("W" in held) - ("S" in held), ("D" in held) - ("A" in held),
-                   self.yaw, "LEFT_SHIFT" in held, self.jump)
+            fwd = ("W" in held) - ("S" in held) or pad_fwd
+            side = ("D" in held) - ("A" in held) or pad_side
+            sprint = "LEFT_SHIFT" in held or pad_sprint
+            crouch = pad_crouch or bool(held & {"C", "LEFT_CTRL"})
+            if self.fly:
+                jump_button = BUTTONS[LAYOUTS[self.settings.pad_layout]["jump"]]
+                rise = ("SPACE" in held or bool(self.pad_buttons & jump_button)) - crouch
+                self.fly_move(st, dt, fwd, side, rise, sprint)
+            else:
+                p.set_crouch(st, crouch)
+                p.step(st, dt, fwd, side, self.yaw, sprint, self.jump)
+                if p.finished:
+                    if self.settings.show_trails:
+                        TRAILS.append(p.finished)
+                        del TRAILS[:-50]
+                    p.finished = None
             self.jump = False
-        if p.pos.z < self.spawn.z - 200 * UNIT_SCALE[self.settings.units]:
+        if not self.fly and p.pos.z < self.spawn.z - 200 * UNIT_SCALE[self.settings.units]:
             p.pos = self.spawn.copy()
             p.vel.zero()
 
@@ -633,6 +856,12 @@ class HALOWALK_OT_start(bpy.types.Operator):
         v.view_rotation = rot
         v.view_distance = 1.0
         v.view_location = eye + rot @ Vector((0, 0, -1))
+
+        if not self.settings.show_distance:
+            self.target = None
+        elif now >= self.next_probe:
+            self.next_probe = now + 0.1
+            self.target = self.probe(context, eye, rot)
 
         if self.recording:
             self.rec_bank += elapsed
@@ -685,6 +914,13 @@ class HaloWalkSettings(bpy.types.PropertyGroup):
                                  min=math.radians(50), max=math.radians(120))
     sensitivity: bpy.props.FloatProperty(name="Mouse Sensitivity", default=1.0, min=0.1, max=5.0)
     floor: bpy.props.BoolProperty(name="Safety floor at Z=0", default=True)
+    pad_layout: bpy.props.EnumProperty(name="Buttons", items=[
+        ("DEFAULT", "Default", "A jumps, LB toggles sprint"),
+        ("BUMPER", "Bumper Jumper", "LB jumps, A toggles sprint")])
+    pad_sensitivity: bpy.props.IntProperty(name="Look Sensitivity", default=3, min=1, max=10)
+    pad_invert: bpy.props.BoolProperty(name="Invert Y", default=False)
+    show_trails: bpy.props.BoolProperty(name="Jump Trails", default=False)
+    show_distance: bpy.props.BoolProperty(name="Distance Readout", default=False)
 
 
 class HALOWALK_PT_panel(bpy.types.Panel):
@@ -698,6 +934,15 @@ class HALOWALK_PT_panel(bpy.types.Panel):
         layout.operator("view3d.halo_walk", icon="PLAY")
         for name in ("preset", "units", "spawn", "floor", "fov", "sensitivity"):
             layout.prop(s, name)
+        box = layout.box()
+        box.label(text="Controller (XInput)")
+        for name in ("pad_layout", "pad_sensitivity", "pad_invert"):
+            box.prop(s, name)
+        box = layout.box()
+        box.label(text="Testing tools")
+        box.prop(s, "show_trails")
+        box.prop(s, "show_distance")
+        box.operator("view3d.halo_walk_clear_trails", icon="TRASH")
         box = layout.box()
         box.label(text="Gametype modifiers")
         for name in ("speed_mult", "jump_mult", "gravity_mult"):
@@ -717,16 +962,32 @@ class HALOWALK_PT_panel(bpy.types.Panel):
             info.label(text="Gravity / sprint are estimates", icon="INFO")
 
 
-classes = (HaloWalkSettings, HALOWALK_OT_start, HALOWALK_PT_panel)
+class HALOWALK_OT_clear_trails(bpy.types.Operator):
+    bl_idname = "view3d.halo_walk_clear_trails"
+    bl_label = "Clear Trails"
+
+    def execute(self, context):
+        TRAILS.clear()
+        if context.area:
+            context.area.tag_redraw()
+        return {"FINISHED"}
+
+
+classes = (HaloWalkSettings, HALOWALK_OT_start, HALOWALK_OT_clear_trails, HALOWALK_PT_panel)
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.halo_walk = bpy.props.PointerProperty(type=HaloWalkSettings)
+    DRAW["trails"] = bpy.types.SpaceView3D.draw_handler_add(draw_trails, (), "WINDOW", "POST_VIEW")
+    bpy.app.handlers.load_post.append(clear_trails_on_load)
 
 
 def unregister():
+    bpy.types.SpaceView3D.draw_handler_remove(DRAW.pop("trails"), "WINDOW")
+    bpy.app.handlers.load_post.remove(clear_trails_on_load)
+    TRAILS.clear()
     del bpy.types.Scene.halo_walk
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
