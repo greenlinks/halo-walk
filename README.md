@@ -4,8 +4,6 @@ First-person playtesting addon for Blender with Halo-style movement.
 
 Walk around your scene using the same feel as Halo: CE, 2, 3, Reach, 4, or Infinite. Useful for checking level scale, jump heights, and geometry in real time.
 
-**Version 1.2** — controller support, fly mode, jump trails, distance readout.
-
 ## Install
 
 1. Download `halo_walk.py`
