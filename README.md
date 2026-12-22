@@ -52,6 +52,12 @@ The panel also shows live numbers for run speed, jump height, crouch jump, and a
 - Very complex or high-poly scenes may build the collider slowly the first time
 - No sliding, ladder climbing, or soft landing animations
 
+## Data sources
+
+Run speeds and acceleration come from the [TSG Forge wiki's movement table](https://wiki.thescriptersguild.com/forge/layout/level-design/metrics/movement-and-player-character-information).
+
+Jump velocities follow [Halopedia](https://www.halopedia.org/Master_Chief_(gameplay)), which lists 2.1 world units per second for CE. The wiki table groups CE with 2 and 3 at 3.08, so Halopedia was used for CE.
+
 ## Notes
 
 - Uses a capsule controller + BVH collision
